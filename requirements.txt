@@ -10,8 +10,10 @@ certifi==2026.5.20
     # via
     #   httpcore
     #   httpx
-click==8.1.8 ; python_full_version < '3.10'
-    # via typer
+click==8.1.8
+    # via
+    #   nlsh-cli
+    #   typer
 colorama==0.4.6 ; sys_platform == 'win32'
     # via
     #   click
