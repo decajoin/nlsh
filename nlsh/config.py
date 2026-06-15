@@ -15,7 +15,10 @@ from pathlib import Path
 try:  # Python 3.11+
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - fallback for 3.9/3.10
-    tomllib = None
+    try:
+        import tomli as tomllib  # provided as a dependency on <3.11
+    except ModuleNotFoundError:
+        tomllib = None
 
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
