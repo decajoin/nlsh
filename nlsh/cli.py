@@ -231,8 +231,11 @@ def run(
         raise typer.Exit(code=1)
 
     if not suggestion.command:
-        msg = suggestion.explanation or "No command could be generated for that request."
-        err_console.print(f"[yellow]{msg}[/yellow]")
+        msg = suggestion.explanation or "无法为该请求生成命令。"
+        console.print(
+            Panel(Text(msg, style="yellow"), title="no command",
+                  border_style="yellow", expand=False)
+        )
         raise typer.Exit(code=1)
 
     command = suggestion.command
