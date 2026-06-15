@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Virtual env (recreate with `uv sync`)
+.venv/
+
+# uv's managed Python downloads (not committed)
+.uv/
+
+# Local config / secrets
+.env
+config.toml
+
+# OS
+.DS_Store
