@@ -1,3 +1,8 @@
 """nlsh — natural language to shell command CLI."""
 
-__version__ = "0.1.0"
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("nlsh")
+except PackageNotFoundError:  # not installed (e.g. running from a source tree)
+    __version__ = "0+unknown"

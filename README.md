@@ -18,6 +18,14 @@ Run it? [y/n/e] (n):
 
 ## Install
 
+Once published to PyPI, install it as a standalone tool:
+
+```sh
+uv tool install nlsh     # or: pipx install nlsh
+```
+
+### From source
+
 One command sets up the virtual environment and all dependencies from the
 lockfile:
 
@@ -80,6 +88,32 @@ that match risky patterns (`rm -rf`, `dd of=/dev/…`, `mkfs`, fork bombs,
 `curl … | sh`, `sudo`, …) are flagged in red and require typing the full word
 `yes` before they run — even under `--yes`. Multi-stage commands (pipes, `&&`)
 are shown with a per-step breakdown.
+
+## Development
+
+```sh
+uv sync                 # installs deps + dev tools (pytest, ruff)
+uv run pytest -q        # run the test suite
+uv run ruff check .     # lint
+```
+
+CI (GitHub Actions) runs ruff + pytest across Python 3.9–3.13 and checks the
+lockfile on every push and PR.
+
+### Releasing
+
+The version is derived from the git tag by `hatch-vcs`, so a release is just a
+tag:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The `Publish` workflow builds the sdist/wheel and uploads them to PyPI via
+[Trusted Publishing](https://docs.pypi.org/trusted-publishers/) (configure a
+`pypi` environment on the repo and register the workflow as a trusted publisher
+— no API token stored).
 
 ## How it works
 
