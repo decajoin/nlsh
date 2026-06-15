@@ -85,6 +85,24 @@ def test_yes_flag_still_gates_dangerous(monkeypatch):
     assert result.exit_code == 130
 
 
+def test_edit_keeps_command_then_runs(monkeypatch):
+    # Non-tty (CliRunner) -> edit falls back to a default-prefilled prompt;
+    # an empty line keeps the command, then "y" runs it.
+    _with_key(monkeypatch)
+    _suggest(monkeypatch, Suggestion("ls", "list", []))
+    _no_real_run(monkeypatch)
+    result = runner.invoke(cli.run_app, ["list"], input="e\n\ny\n")
+    assert result.exit_code == 0
+
+
+def test_edit_to_empty_cancels(monkeypatch):
+    _with_key(monkeypatch)
+    _suggest(monkeypatch, Suggestion("ls", "list", []))
+    monkeypatch.setattr(cli, "_edit_command", lambda command: "")
+    result = runner.invoke(cli.run_app, ["list"], input="e\n")
+    assert result.exit_code == 130
+
+
 def test_empty_command_exits_1(monkeypatch):
     _with_key(monkeypatch)
     _suggest(monkeypatch, Suggestion("", "not a shell task", []))

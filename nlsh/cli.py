@@ -155,6 +155,24 @@ def _render_risks(risks: List[str]) -> None:
     console.print(Panel(warn, border_style="red", expand=False))
 
 
+def _edit_command(command: str) -> str:
+    """Let the user edit `command` on a line pre-filled with the current text.
+
+    Uses prompt_toolkit so the command sits in the editable buffer (cursor at the
+    end) regardless of the readline backend — `readline`'s startup hook is a no-op
+    under the libedit build that ships with many Pythons. Falls back to a plain
+    prompt when prompt_toolkit is unavailable or stdin is not a terminal.
+    """
+    if sys.stdin.isatty():
+        try:
+            from prompt_toolkit import prompt as ptk_prompt
+
+            return ptk_prompt("$ ", default=command).strip()
+        except Exception:
+            pass
+    return Prompt.ask("Edit command", default=command).strip()
+
+
 def _confirm_dangerous() -> bool:
     """Require the user to type the full word 'yes'."""
     typed = Prompt.ask(
@@ -269,18 +287,10 @@ def run(
             raise typer.Exit(code=130)
 
         if choice == "e":
-            edited = None
-            try:
-                edited = typer.edit(command + "\n")
-            except Exception:  # editor not available
-                edited = None
-            if edited is None:
-                edited = Prompt.ask("Edit command", default=command)
-            command = edited.strip()
+            command = _edit_command(command)
             if not command:
                 console.print("[dim]Empty command, cancelled.[/dim]")
                 raise typer.Exit(code=130)
-            console.print(f"[dim]$ {command}[/dim]")
             continue  # re-loop: re-check risk and re-prompt on the edited command
 
         # choice == "y"
