@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import subprocess
 import sys
 from typing import List, Optional
@@ -15,18 +16,69 @@ from rich.prompt import Prompt
 from rich.text import Text
 
 from . import __version__
-from .config import config_path, load_config
-from .llm import LLMError, suggest_command
+from .config import (
+    PRO_MODEL,
+    config_path,
+    load_config,
+    save_config,
+)
+from .llm import LLMError, Suggestion, suggest_command
 
-app = typer.Typer(
+run_app = typer.Typer(
     add_completion=False,
     help="Describe what you want in natural language; nlsh proposes a shell "
-    "command and asks before running it.",
+    "command and asks before running it. Run `nlsh config set-key` to store "
+    "your API key.",
 )
+config_app = typer.Typer(
+    add_completion=False,
+    no_args_is_help=True,
+    help="Manage nlsh configuration (~/.config/nlsh/config.toml).",
+)
+
 console = Console()
 err_console = Console(stderr=True)
 
 
+# --------------------------------------------------------------------------- #
+# Dangerous-command detection
+# --------------------------------------------------------------------------- #
+# Each entry: (compiled pattern, human-readable reason). A match means the
+# command needs an explicit typed "yes" before it runs.
+_RISK_PATTERNS = [
+    (re.compile(r"\brm\s+-\w*[rf]\w*\s+(/|/\*|~|\$HOME)(\s|/|$)"),
+     "递归删除根目录或家目录 (rm -rf /)"),
+    (re.compile(r"\brm\s+-\w*[rf]"),
+     "强制/递归删除文件，可能不可恢复 (rm -rf)"),
+    (re.compile(r"\bdd\b[^|;&]*\bof=/dev/"),
+     "用 dd 直接写入磁盘设备，会覆盖数据"),
+    (re.compile(r"\bmkfs\b"),
+     "格式化文件系统 (mkfs)，会清空目标"),
+    (re.compile(r">\s*/dev/(sd|nvme|hd|vd|disk|mmcblk)"),
+     "重定向写入块设备，会破坏磁盘"),
+    (re.compile(r":\s*\(\s*\)\s*\{"),
+     "疑似 fork 炸弹，会耗尽系统资源"),
+    (re.compile(r"\bchmod\s+-R\b"),
+     "递归修改权限 (chmod -R)，影响面大"),
+    (re.compile(r"\bchown\s+-R\b"),
+     "递归修改属主 (chown -R)，影响面大"),
+    (re.compile(r"\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba)?sh\b"),
+     "下载脚本直接执行 (curl | sh)，来源不可信"),
+    (re.compile(r"\b(shutdown|reboot|halt|poweroff)\b|\binit\s+0\b"),
+     "关机/重启系统"),
+    (re.compile(r"\bsudo\b"),
+     "以 root 权限执行"),
+]
+
+
+def risk_check(command: str) -> List[str]:
+    """Return a list of reasons the command looks dangerous (empty if safe)."""
+    return [reason for pattern, reason in _RISK_PATTERNS if pattern.search(command)]
+
+
+# --------------------------------------------------------------------------- #
+# Environment detection
+# --------------------------------------------------------------------------- #
 def _detect_shell() -> str:
     shell = os.environ.get("SHELL", "")
     return os.path.basename(shell) if shell else "sh"
@@ -56,7 +108,7 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-def _run_command(command: str, shell: str) -> int:
+def _run_command(command: str) -> int:
     """Run the command in the user's shell, inheriting the terminal."""
     shell_path = os.environ.get("SHELL") or "/bin/sh"
     try:
@@ -69,13 +121,66 @@ def _run_command(command: str, shell: str) -> int:
         return 1
 
 
-@app.command()
-def main(
+# --------------------------------------------------------------------------- #
+# Rendering
+# --------------------------------------------------------------------------- #
+def _render_suggestion(suggestion: Suggestion, command: str) -> None:
+    body = Text()
+    body.append("$ ", style="dim")
+    body.append(command, style="bold cyan")
+    if suggestion.explanation:
+        body.append("\n\n")
+        body.append(suggestion.explanation, style="dim")
+    console.print(
+        Panel(body, title="proposed command", border_style="cyan", expand=False)
+    )
+
+    if len(suggestion.steps) > 1:
+        steps = Text()
+        for i, (part, explain) in enumerate(suggestion.steps, 1):
+            steps.append(f"{i}. ", style="bold")
+            steps.append(part, style="cyan")
+            if explain:
+                steps.append(f"\n   {explain}", style="dim")
+            if i < len(suggestion.steps):
+                steps.append("\n")
+        console.print(Panel(steps, title="步骤分解", border_style="dim", expand=False))
+
+
+def _render_risks(risks: List[str]) -> None:
+    warn = Text()
+    warn.append("⚠ 危险操作检测\n", style="bold red")
+    for reason in risks:
+        warn.append(f"  • {reason}\n", style="red")
+    console.print(Panel(warn, border_style="red", expand=False))
+
+
+def _confirm_dangerous() -> bool:
+    """Require the user to type the full word 'yes'."""
+    typed = Prompt.ask(
+        "[bold red]此命令被标记为危险，输入完整的 'yes' 才执行[/bold red]",
+        default="",
+        show_default=False,
+    )
+    return typed.strip() == "yes"
+
+
+# --------------------------------------------------------------------------- #
+# Main run command (default, no subcommand name)
+# --------------------------------------------------------------------------- #
+@run_app.command()
+def run(
     query: Optional[List[str]] = typer.Argument(
         None, help="Natural language description of what you want to do."
     ),
+    pro: bool = typer.Option(
+        False, "--pro", help=f"Use the stronger model ({PRO_MODEL}) for this request."
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", "-m", help="Override the model id for this request."
+    ),
     yes: bool = typer.Option(
-        False, "--yes", "-y", help="Run the suggested command without confirmation."
+        False, "--yes", "-y", help="Run without confirmation (dangerous commands still prompt)."
     ),
     dry_run: bool = typer.Option(
         False, "--dry-run", "-n", help="Only print the command; never run it."
@@ -89,7 +194,8 @@ def main(
     if not query:
         err_console.print(
             "[yellow]Usage:[/yellow] nlsh <what you want to do>\n"
-            "Example: nlsh find the 5 largest files under this directory"
+            "Example: nlsh find the 5 largest files under this directory\n"
+            "First time? Run:  nlsh config set-key"
         )
         raise typer.Exit(code=2)
 
@@ -98,17 +204,25 @@ def main(
     if not cfg.has_key:
         err_console.print(
             "[red]No DeepSeek API key found.[/red]\n"
-            "Set one with:  [bold]export DEEPSEEK_API_KEY=sk-...[/bold]\n"
-            f"or add  api_key = \"sk-...\"  to  {config_path()}"
+            "Set one with:  [bold]nlsh config set-key[/bold]\n"
+            "or:           [bold]export DEEPSEEK_API_KEY=sk-...[/bold]"
         )
         raise typer.Exit(code=1)
+
+    # Model override precedence: --model > --pro > configured default.
+    if model:
+        cfg.model = model
+    elif pro:
+        cfg.model = PRO_MODEL
 
     shell = _detect_shell()
     os_name = _detect_os()
     cwd = os.getcwd()
 
     try:
-        with console.status("[dim]Asking DeepSeek…[/dim]", spinner="dots"):
+        with console.status(
+            f"[dim]Asking DeepSeek ({cfg.model})…[/dim]", spinner="dots"
+        ):
             suggestion = suggest_command(
                 request, cfg, os_name=os_name, shell=shell, cwd=cwd
             )
@@ -122,45 +236,110 @@ def main(
         raise typer.Exit(code=1)
 
     command = suggestion.command
-    body = Text()
-    body.append("$ ", style="dim")
-    body.append(command, style="bold cyan")
-    if suggestion.explanation:
-        body.append("\n\n")
-        body.append(suggestion.explanation, style="dim")
-    console.print(Panel(body, title="proposed command", border_style="cyan", expand=False))
+    _render_suggestion(suggestion, command)
 
     if dry_run:
         return
 
+    # --yes auto-runs only safe commands; dangerous ones still require a typed yes.
     if yes:
-        raise typer.Exit(code=_run_command(command, shell))
+        risks = risk_check(command)
+        if risks:
+            _render_risks(risks)
+            if not _confirm_dangerous():
+                console.print("[dim]Cancelled.[/dim]")
+                raise typer.Exit(code=130)
+        raise typer.Exit(code=_run_command(command))
 
-    choice = Prompt.ask(
-        "[bold]Run it?[/bold]",
-        choices=["y", "n", "e"],
-        default="n",
-        show_choices=True,
-    )
+    # Interactive confirm loop (re-checks risk after an edit).
+    while True:
+        risks = risk_check(command)
+        if risks:
+            _render_risks(risks)
 
-    if choice == "n":
-        console.print("[dim]Cancelled.[/dim]")
-        raise typer.Exit(code=130)
+        choice = Prompt.ask(
+            "[bold]Run it?[/bold]", choices=["y", "n", "e"], default="n"
+        )
 
-    if choice == "e":
-        try:
-            command = typer.edit(command + "\n")
-        except Exception:  # editor not available
-            command = None
-        if command is None:
-            # Fall back to inline editing prompt.
-            command = Prompt.ask("Edit command", default=suggestion.command)
-        command = command.strip()
-        if not command:
-            console.print("[dim]Empty command, cancelled.[/dim]")
+        if choice == "n":
+            console.print("[dim]Cancelled.[/dim]")
             raise typer.Exit(code=130)
 
-    raise typer.Exit(code=_run_command(command, shell))
+        if choice == "e":
+            edited = None
+            try:
+                edited = typer.edit(command + "\n")
+            except Exception:  # editor not available
+                edited = None
+            if edited is None:
+                edited = Prompt.ask("Edit command", default=command)
+            command = edited.strip()
+            if not command:
+                console.print("[dim]Empty command, cancelled.[/dim]")
+                raise typer.Exit(code=130)
+            console.print(f"[dim]$ {command}[/dim]")
+            continue  # re-loop: re-check risk and re-prompt on the edited command
+
+        # choice == "y"
+        if risks and not _confirm_dangerous():
+            console.print("[dim]Cancelled.[/dim]")
+            raise typer.Exit(code=130)
+        break
+
+    raise typer.Exit(code=_run_command(command))
+
+
+# --------------------------------------------------------------------------- #
+# `nlsh config ...` subcommands
+# --------------------------------------------------------------------------- #
+@config_app.command("set-key")
+def config_set_key(
+    model: Optional[str] = typer.Option(
+        None, "--model", "-m", help="Also set the default model."
+    ),
+) -> None:
+    """Store your DeepSeek API key in the config file (mode 0600)."""
+    key = Prompt.ask("DeepSeek API key", password=True)
+    key = (key or "").strip()
+    if not key:
+        err_console.print("[yellow]No key entered, nothing changed.[/yellow]")
+        raise typer.Exit(code=1)
+    path = save_config({"api_key": key, "model": model})
+    console.print(f"[green]Saved[/green] to {path}")
+
+
+@config_app.command("set-model")
+def config_set_model(
+    model: str = typer.Argument(..., help="Model id, e.g. deepseek-v4-pro."),
+) -> None:
+    """Set the default model in the config file."""
+    path = save_config({"model": model})
+    console.print(f"[green]Saved[/green] model = {model}  ({path})")
+
+
+@config_app.command("show")
+def config_show() -> None:
+    """Show the resolved configuration (the API key is masked)."""
+    cfg = load_config()
+    masked = "—"
+    if cfg.api_key:
+        k = cfg.api_key
+        masked = f"{k[:4]}…{k[-4:]}" if len(k) > 8 else "set"
+    console.print(f"config file : {config_path()}")
+    console.print(f"api_key     : {masked}")
+    console.print(f"base_url    : {cfg.base_url}")
+    console.print(f"model       : {cfg.model}")
+
+
+# --------------------------------------------------------------------------- #
+# Entry point: route `nlsh config ...` to config_app, everything else to run.
+# --------------------------------------------------------------------------- #
+def app() -> None:
+    argv = sys.argv[1:]
+    if argv and argv[0] == "config":
+        config_app(args=argv[1:], prog_name="nlsh config")
+    else:
+        run_app(args=argv, prog_name="nlsh")
 
 
 if __name__ == "__main__":  # pragma: no cover

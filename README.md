@@ -38,13 +38,22 @@ pip install -e .
 
 ## Configure
 
-Set your DeepSeek API key via environment variable:
+Easiest — store the key interactively (written to `~/.config/nlsh/config.toml`,
+mode 0600):
+
+```sh
+nlsh config set-key
+nlsh config set-model deepseek-v4-pro   # optional, change default model
+nlsh config show                        # show resolved config (key masked)
+```
+
+Or via environment variable:
 
 ```sh
 export DEEPSEEK_API_KEY=sk-...
 ```
 
-or create `~/.config/nlsh/config.toml`:
+or edit `~/.config/nlsh/config.toml` directly:
 
 ```toml
 api_key  = "sk-..."
@@ -59,10 +68,18 @@ Resolution order for each setting is: environment variable → config file → d
 ```sh
 nlsh <natural language request>
 
-  -y, --yes       run without confirmation
-  -n, --dry-run   only print the command, never run it
-  --version       show version
+  -y, --yes        run without confirmation (dangerous commands still prompt)
+  -n, --dry-run    only print the command, never run it
+      --pro        use the stronger model (deepseek-v4-pro) for this request
+  -m, --model ID   override the model id for this request
+      --version    show version
 ```
+
+At the confirmation prompt: `y` runs, `n` cancels, `e` edits first. Commands
+that match risky patterns (`rm -rf`, `dd of=/dev/…`, `mkfs`, fork bombs,
+`curl … | sh`, `sudo`, …) are flagged in red and require typing the full word
+`yes` before they run — even under `--yes`. Multi-stage commands (pipes, `&&`)
+are shown with a per-step breakdown.
 
 ## How it works
 

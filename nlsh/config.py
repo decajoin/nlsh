@@ -21,7 +21,12 @@ except ModuleNotFoundError:  # pragma: no cover - fallback for 3.9/3.10
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 # deepseek-chat / deepseek-reasoner are deprecated on 2026-07-24;
 # v4 models are the current generation (…-flash is the cheaper/faster tier).
-DEFAULT_MODEL = "deepseek-v4-flash"
+FLASH_MODEL = "deepseek-v4-flash"
+PRO_MODEL = "deepseek-v4-pro"
+DEFAULT_MODEL = FLASH_MODEL
+
+# Keys we own in the config file and are allowed to (re)write.
+WRITABLE_KEYS = ("api_key", "base_url", "model")
 
 
 def config_path() -> Path:
@@ -76,3 +81,34 @@ def load_config() -> Config:
         or DEFAULT_MODEL
     )
     return Config(api_key=api_key, base_url=base_url.rstrip("/"), model=model)
+
+
+def _toml_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def save_config(updates: dict) -> Path:
+    """Merge `updates` into the config file and write it back (mode 0600).
+
+    Only WRITABLE_KEYS are persisted; values of None are ignored. The file is
+    rewritten as flat top-level keys, which the loader also accepts.
+    """
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    current = {k: v for k, v in _load_file().items() if k in WRITABLE_KEYS}
+    for key, value in updates.items():
+        if key in WRITABLE_KEYS and value is not None:
+            current[key] = value
+
+    lines = ["# nlsh configuration\n"]
+    for key in WRITABLE_KEYS:
+        value = current.get(key)
+        if value:
+            lines.append(f'{key} = "{_toml_escape(str(value))}"\n')
+    path.write_text("".join(lines), encoding="utf-8")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+    return path

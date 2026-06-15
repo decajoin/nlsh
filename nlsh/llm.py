@@ -7,7 +7,8 @@ call constrained to JSON output.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import List, Tuple
 
 import httpx
 
@@ -24,9 +25,16 @@ Rules:
 - Do NOT wrap the command in markdown fences or backticks.
 - If the request is impossible or unsafe to express as one command, set
   "command" to an empty string and explain why.
+- If the command has multiple stages (joined by pipes |, && or ;), break it
+  down: list each stage in "steps" with the exact segment and what it does.
+  For a single simple command, return an empty "steps" array.
 
 Respond ONLY with a JSON object of the form:
-{"command": "<the command>", "explanation": "<one short sentence in the user's language>"}
+{
+  "command": "<the command>",
+  "explanation": "<one short sentence in the user's language>",
+  "steps": [{"part": "<command segment>", "explain": "<what this stage does>"}]
+}
 """
 
 
@@ -34,6 +42,7 @@ Respond ONLY with a JSON object of the form:
 class Suggestion:
     command: str
     explanation: str
+    steps: List[Tuple[str, str]] = field(default_factory=list)
 
 
 class LLMError(RuntimeError):
@@ -98,4 +107,16 @@ def suggest_command(
 
     command = str(data.get("command", "")).strip()
     explanation = str(data.get("explanation", "")).strip()
-    return Suggestion(command=command, explanation=explanation)
+
+    steps: List[Tuple[str, str]] = []
+    raw_steps = data.get("steps")
+    if isinstance(raw_steps, list):
+        for item in raw_steps:
+            if not isinstance(item, dict):
+                continue
+            part = str(item.get("part", "")).strip()
+            explain = str(item.get("explain", "")).strip()
+            if part:
+                steps.append((part, explain))
+
+    return Suggestion(command=command, explanation=explanation, steps=steps)
