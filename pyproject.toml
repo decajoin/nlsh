@@ -1,5 +1,5 @@
 [project]
-name = "nlsh"
+name = "nlsh-cli"
 dynamic = ["version"]
 description = "Turn natural language into shell commands via the DeepSeek API, with a confirm-before-run step."
 readme = "README.md"
@@ -21,8 +21,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/yangyiqi/nlsh"
-Repository = "https://github.com/yangyiqi/nlsh"
+Homepage = "https://github.com/decajoin/nlsh"
+Repository = "https://github.com/decajoin/nlsh"
 
 [project.scripts]
 nlsh = "nlsh.cli:app"

@@ -202,7 +202,7 @@ wheels = [
 ]
 
 [[package]]
-name = "nlsh"
+name = "nlsh-cli"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

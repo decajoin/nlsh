@@ -18,10 +18,11 @@ Run it? [y/n/e] (n):
 
 ## Install
 
-Once published to PyPI, install it as a standalone tool:
+Once published to PyPI, install it as a standalone tool (the package is
+`nlsh-cli`; the command it installs is `nlsh`):
 
 ```sh
-uv tool install nlsh     # or: pipx install nlsh
+uv tool install nlsh-cli     # or: pipx install nlsh-cli
 ```
 
 ### From source
