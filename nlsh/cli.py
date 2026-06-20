@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 from typing import List, Optional
 
 import typer
 from rich.console import Console
+from rich.live import Live
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.text import Text
@@ -22,7 +25,14 @@ from .config import (
     load_config,
     save_config,
 )
-from .llm import LLMError, Suggestion, suggest_command
+from .llm import (
+    LLMError,
+    Suggestion,
+    explain_command,
+    extract_partial_command,
+    stream_command,
+    suggest_command,
+)
 
 run_app = typer.Typer(
     add_completion=False,
@@ -35,9 +45,46 @@ config_app = typer.Typer(
     no_args_is_help=True,
     help="Manage nlsh configuration (~/.config/nlsh/config.toml).",
 )
+explain_app = typer.Typer(add_completion=False)
 
 console = Console()
 err_console = Console(stderr=True)
+
+
+# --------------------------------------------------------------------------- #
+# Clipboard
+# --------------------------------------------------------------------------- #
+def _copy_to_clipboard(text: str) -> str:
+    """Copy `text` to the clipboard. Returns the method used, or "" on failure.
+
+    Prefers an OSC 52 terminal escape: it routes through the terminal to the
+    *local* clipboard, which is what you want over SSH (local tools like pbcopy
+    or xclip would only touch the remote machine's clipboard). Falls back to
+    local clipboard tools when there is no terminal.
+    """
+    if sys.stdout.isatty():
+        try:
+            b64 = base64.b64encode(text.encode()).decode()
+            sys.stdout.write(f"\033]52;c;{b64}\a")
+            sys.stdout.flush()
+            return "osc52"
+        except Exception:
+            pass
+    tools = [
+        (["pbcopy"], "pbcopy"),
+        (["wl-copy"], "wl-copy"),
+        (["xclip", "-selection", "clipboard"], "xclip"),
+        (["xsel", "--clipboard", "--input"], "xsel"),
+        (["clip.exe"], "clip"),
+    ]
+    for argv, name in tools:
+        if shutil.which(argv[0]):
+            try:
+                subprocess.run(argv, input=text.encode(), check=True)
+                return name
+            except (OSError, subprocess.CalledProcessError):
+                continue
+    return ""
 
 
 # --------------------------------------------------------------------------- #
@@ -155,6 +202,29 @@ def _render_risks(risks: List[str]) -> None:
     console.print(Panel(warn, border_style="red", expand=False))
 
 
+def _stream_with_live(request, cfg, os_name, shell, cwd) -> Suggestion:
+    """Stream the command, showing it type out live, then return the Suggestion.
+
+    The live preview is transient: once the stream completes the caller renders
+    the final panel (with explanation and step breakdown) in its place.
+    """
+    def panel_for(partial: str) -> Panel:
+        body = Text()
+        body.append("$ ", style="dim")
+        body.append(partial or "…", style="bold cyan")
+        return Panel(
+            body, title=f"streaming ({cfg.model})", border_style="cyan", expand=False
+        )
+
+    with Live(panel_for(""), console=console, transient=True, refresh_per_second=20) as live:
+        def on_delta(content: str) -> None:
+            live.update(panel_for(extract_partial_command(content)))
+
+        return stream_command(
+            request, cfg, os_name=os_name, shell=shell, cwd=cwd, on_delta=on_delta
+        )
+
+
 def _edit_command(command: str) -> str:
     """Let the user edit `command` on a line pre-filled with the current text.
 
@@ -203,6 +273,9 @@ def run(
     dry_run: bool = typer.Option(
         False, "--dry-run", "-n", help="Only print the command; never run it."
     ),
+    no_stream: bool = typer.Option(
+        False, "--no-stream", help="Disable streaming; wait for the full response."
+    ),
     version: bool = typer.Option(
         False, "--version", callback=_version_callback, is_eager=True,
         help="Show version and exit."
@@ -237,13 +310,17 @@ def run(
     os_name = _detect_os()
     cwd = os.getcwd()
 
+    use_stream = not no_stream and sys.stdout.isatty()
     try:
-        with console.status(
-            f"[dim]Asking DeepSeek ({cfg.model})…[/dim]", spinner="dots"
-        ):
-            suggestion = suggest_command(
-                request, cfg, os_name=os_name, shell=shell, cwd=cwd
-            )
+        if use_stream:
+            suggestion = _stream_with_live(request, cfg, os_name, shell, cwd)
+        else:
+            with console.status(
+                f"[dim]Asking DeepSeek ({cfg.model})…[/dim]", spinner="dots"
+            ):
+                suggestion = suggest_command(
+                    request, cfg, os_name=os_name, shell=shell, cwd=cwd
+                )
     except LLMError as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=1)
@@ -279,12 +356,26 @@ def run(
             _render_risks(risks)
 
         choice = Prompt.ask(
-            "[bold]Run it?[/bold]", choices=["y", "n", "e"], default="n"
+            "[bold]Run it?[/bold] [dim](y run / n cancel / e edit / c copy)[/dim]",
+            choices=["y", "n", "e", "c"],
+            default="n",
+            show_choices=False,
         )
 
         if choice == "n":
             console.print("[dim]Cancelled.[/dim]")
             raise typer.Exit(code=130)
+
+        if choice == "c":
+            method = _copy_to_clipboard(command)
+            if method:
+                console.print(f"[green]Copied to clipboard[/green] [dim]({method})[/dim]")
+            else:
+                console.print(
+                    "[yellow]No clipboard tool found.[/yellow] Copy it manually:\n"
+                    f"  {command}"
+                )
+            raise typer.Exit(code=0)
 
         if choice == "e":
             command = _edit_command(command)
@@ -345,12 +436,48 @@ def config_show() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Entry point: route `nlsh config ...` to config_app, everything else to run.
+# `nlsh explain <command>` — reverse mode
+# --------------------------------------------------------------------------- #
+@explain_app.command(context_settings={"ignore_unknown_options": True})
+def explain(
+    command: List[str] = typer.Argument(
+        ..., help="The shell command to explain (quote it or just paste it)."
+    ),
+) -> None:
+    """Explain what an existing shell command does, stage by stage."""
+    text = " ".join(command).strip()
+    if not text:
+        err_console.print("[yellow]Usage:[/yellow] nlsh explain <command>")
+        raise typer.Exit(code=2)
+
+    cfg = load_config()
+    if not cfg.has_key:
+        err_console.print(
+            "[red]No DeepSeek API key found.[/red] Run [bold]nlsh config set-key[/bold]."
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        with console.status("[dim]Asking DeepSeek…[/dim]", spinner="dots"):
+            suggestion = explain_command(
+                text, cfg, os_name=_detect_os(), shell=_detect_shell()
+            )
+    except LLMError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    _render_suggestion(suggestion, suggestion.command)
+
+
+# --------------------------------------------------------------------------- #
+# Entry point: route `nlsh config`/`nlsh explain` to their apps, else run.
 # --------------------------------------------------------------------------- #
 def app() -> None:
     argv = sys.argv[1:]
     if argv and argv[0] == "config":
         config_app(args=argv[1:], prog_name="nlsh config")
+    elif argv and argv[0] == "explain":
+        explain_app(args=argv[1:], prog_name="nlsh explain")
     else:
         run_app(args=argv, prog_name="nlsh")
 

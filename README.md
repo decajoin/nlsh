@@ -81,14 +81,31 @@ nlsh <natural language request>
   -n, --dry-run    only print the command, never run it
       --pro        use the stronger model (deepseek-v4-pro) for this request
   -m, --model ID   override the model id for this request
+      --no-stream  wait for the full response instead of streaming it
       --version    show version
 ```
 
-At the confirmation prompt: `y` runs, `n` cancels, `e` edits first. Commands
-that match risky patterns (`rm -rf`, `dd of=/dev/…`, `mkfs`, fork bombs,
-`curl … | sh`, `sudo`, …) are flagged in red and require typing the full word
-`yes` before they run — even under `--yes`. Multi-stage commands (pipes, `&&`)
-are shown with a per-step breakdown.
+The command streams in live as the model generates it (on a terminal); use
+`--no-stream` to disable.
+
+At the confirmation prompt: `y` runs, `n` cancels, `e` edits first, `c` copies
+the command to the clipboard without running it. Commands that match risky
+patterns (`rm -rf`, `dd of=/dev/…`, `mkfs`, fork bombs, `curl … | sh`, `sudo`,
+…) are flagged in red and require typing the full word `yes` before they run —
+even under `--yes`. Multi-stage commands (pipes, `&&`) are shown with a per-step
+breakdown.
+
+### Explain a command (reverse mode)
+
+Paste a command you don't understand and get a stage-by-stage breakdown:
+
+```sh
+nlsh explain git log --oneline --graph --decorate
+```
+
+Clipboard copy uses an OSC 52 terminal escape by default, so it reaches your
+*local* clipboard even over SSH. When there is no terminal it falls back to
+`pbcopy`/`wl-copy`/`xclip`/`xsel`/`clip.exe`.
 
 ## Development
 
