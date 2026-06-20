@@ -108,3 +108,82 @@ def test_empty_command_exits_1(monkeypatch):
     _suggest(monkeypatch, Suggestion("", "not a shell task", []))
     result = runner.invoke(cli.run_app, ["-n", "write a poem"])
     assert result.exit_code == 1
+
+
+def test_copy_choice_copies_and_exits_0(monkeypatch):
+    _with_key(monkeypatch)
+    _suggest(monkeypatch, Suggestion("ls -la", "list", []))
+    monkeypatch.setattr(cli, "_run_command", lambda cmd: 0)
+    copied = {}
+    monkeypatch.setattr(cli, "_copy_to_clipboard",
+                        lambda text: copied.setdefault("text", text) or "test")
+    result = runner.invoke(cli.run_app, ["list"], input="c\n")
+    assert result.exit_code == 0
+    assert copied["text"] == "ls -la"
+
+
+def test_copy_prefers_osc52_on_tty(monkeypatch):
+    import base64
+
+    written = []
+
+    class FakeOut:
+        def isatty(self):
+            return True
+
+        def write(self, s):
+            written.append(s)
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(cli.sys, "stdout", FakeOut())
+    method = cli._copy_to_clipboard("ls -la")
+    assert method == "osc52"
+    out = "".join(written)
+    assert "\033]52;c;" in out
+    assert base64.b64encode(b"ls -la").decode() in out
+
+
+def test_copy_falls_back_to_tool_without_tty(monkeypatch):
+    class FakeOut:
+        def isatty(self):
+            return False
+
+    monkeypatch.setattr(cli.sys, "stdout", FakeOut())
+    monkeypatch.setattr(
+        cli.shutil, "which",
+        lambda name: "/usr/bin/" + name if name == "xclip" else None,
+    )
+    seen = {}
+    monkeypatch.setattr(
+        cli.subprocess, "run",
+        lambda argv, **k: seen.setdefault("argv", argv),
+    )
+    method = cli._copy_to_clipboard("ls")
+    assert method == "xclip"
+    assert seen["argv"][0] == "xclip"
+
+
+def test_explain_renders_and_exits_0(monkeypatch):
+    monkeypatch.setattr(
+        cli, "load_config",
+        lambda: Config(api_key="sk", base_url="x", model="m"),
+    )
+    monkeypatch.setattr(
+        cli, "explain_command",
+        lambda *a, **k: Suggestion("git log --oneline", "shows compact history",
+                                   [("git log", "history"), ("--oneline", "compact")]),
+    )
+    result = runner.invoke(cli.explain_app, ["git", "log", "--oneline"])
+    assert result.exit_code == 0
+    assert "git log --oneline" in result.stdout
+
+
+def test_explain_missing_key_exits_1(monkeypatch):
+    monkeypatch.setattr(
+        cli, "load_config",
+        lambda: Config(api_key=None, base_url="x", model="m"),
+    )
+    result = runner.invoke(cli.explain_app, ["ls"])
+    assert result.exit_code == 1

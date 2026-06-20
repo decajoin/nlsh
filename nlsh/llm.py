@@ -1,14 +1,15 @@
-"""DeepSeek client: turn a natural language request into a shell command.
+"""DeepSeek client: natural language <-> shell command.
 
-The DeepSeek API is OpenAI-compatible, so this is a single chat-completions
-call constrained to JSON output.
+The DeepSeek API is OpenAI-compatible, so these are chat-completions calls
+constrained to JSON output. Both a buffered and a streaming variant are
+provided for the NL->command direction, plus a reverse "explain" call.
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import httpx
 
@@ -46,6 +47,28 @@ Respond ONLY with a JSON object of the form:
 }
 """
 
+EXPLAIN_PROMPT = """\
+You are nlsh. The user gives you an existing shell command; explain what it does.
+
+Rules:
+- Echo the command back unchanged in "command".
+- "explanation": one short sentence summarising the overall effect, in the
+  user's language (match the language of the request/comment if present, else
+  default to Chinese).
+- "steps": break the command into its stages (split on pipes |, && or ;, and
+  group flags with their command). For each stage give the exact "part" and a
+  short "explain" of what it does, including notable flags. For a trivial
+  one-piece command you may still list a single step.
+- Be accurate; do not invent flags that are not present.
+
+Respond ONLY with a JSON object of the form:
+{
+  "command": "<the command, unchanged>",
+  "explanation": "<one short sentence>",
+  "steps": [{"part": "<segment>", "explain": "<what it does>"}]
+}
+"""
+
 
 @dataclass
 class Suggestion:
@@ -67,51 +90,30 @@ def _user_message(query: str, os_name: str, shell: str, cwd: str) -> str:
     )
 
 
-def suggest_command(
-    query: str,
-    cfg: Config,
-    *,
-    os_name: str,
-    shell: str,
-    cwd: str,
-    timeout: float = 30.0,
-) -> Suggestion:
-    if not cfg.has_key:
-        raise LLMError("No API key configured.")
-
-    payload = {
-        "model": cfg.model,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": _user_message(query, os_name, shell, cwd)},
-        ],
-        "temperature": 0.0,
-        "response_format": {"type": "json_object"},
-        "stream": False,
-    }
-    headers = {
+def _headers(cfg: Config) -> dict:
+    return {
         "Authorization": f"Bearer {cfg.api_key}",
         "Content-Type": "application/json",
     }
 
-    try:
-        resp = httpx.post(
-            f"{cfg.base_url}/chat/completions",
-            json=payload,
-            headers=headers,
-            timeout=timeout,
-        )
-    except httpx.HTTPError as exc:
-        raise LLMError(f"Request to DeepSeek failed: {exc}") from exc
 
-    if resp.status_code != 200:
-        detail = resp.text.strip()
-        raise LLMError(f"DeepSeek returned HTTP {resp.status_code}: {detail[:300]}")
+def _payload(cfg: Config, system: str, user: str, *, stream: bool) -> dict:
+    return {
+        "model": cfg.model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0.0,
+        "response_format": {"type": "json_object"},
+        "stream": stream,
+    }
 
+
+def _suggestion_from_content(content: str) -> Suggestion:
     try:
-        content = resp.json()["choices"][0]["message"]["content"]
         data = json.loads(content)
-    except (KeyError, IndexError, ValueError) as exc:
+    except ValueError as exc:
         raise LLMError(f"Could not parse DeepSeek response: {exc}") from exc
 
     command = str(data.get("command", "")).strip()
@@ -129,3 +131,146 @@ def suggest_command(
                 steps.append((part, explain))
 
     return Suggestion(command=command, explanation=explanation, steps=steps)
+
+
+def _request_content(cfg: Config, system: str, user: str, timeout: float) -> str:
+    """Buffered (non-streaming) chat-completions call returning message content."""
+    if not cfg.has_key:
+        raise LLMError("No API key configured.")
+    try:
+        resp = httpx.post(
+            f"{cfg.base_url}/chat/completions",
+            json=_payload(cfg, system, user, stream=False),
+            headers=_headers(cfg),
+            timeout=timeout,
+        )
+    except httpx.HTTPError as exc:
+        raise LLMError(f"Request to DeepSeek failed: {exc}") from exc
+
+    if resp.status_code != 200:
+        detail = resp.text.strip()
+        raise LLMError(f"DeepSeek returned HTTP {resp.status_code}: {detail[:300]}")
+
+    try:
+        return resp.json()["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, ValueError) as exc:
+        raise LLMError(f"Could not parse DeepSeek response: {exc}") from exc
+
+
+def suggest_command(
+    query: str,
+    cfg: Config,
+    *,
+    os_name: str,
+    shell: str,
+    cwd: str,
+    timeout: float = 30.0,
+) -> Suggestion:
+    content = _request_content(
+        cfg, SYSTEM_PROMPT, _user_message(query, os_name, shell, cwd), timeout
+    )
+    return _suggestion_from_content(content)
+
+
+def explain_command(
+    command: str,
+    cfg: Config,
+    *,
+    os_name: str,
+    shell: str,
+    timeout: float = 30.0,
+) -> Suggestion:
+    """Reverse mode: given a shell command, describe what it does."""
+    user = f"OS: {os_name}\nShell: {shell}\n\nCommand to explain:\n{command}"
+    suggestion = _suggestion_from_content(
+        _request_content(cfg, EXPLAIN_PROMPT, user, timeout)
+    )
+    # Always keep the user's original command, even if the model rephrased it.
+    suggestion.command = command
+    return suggestion
+
+
+def extract_partial_command(buffer: str) -> str:
+    """Best-effort extraction of the (possibly incomplete) "command" string value
+    from a partial JSON buffer, for live display while streaming."""
+    key = buffer.find('"command"')
+    if key == -1:
+        return ""
+    colon = buffer.find(":", key + 9)
+    if colon == -1:
+        return ""
+    quote = buffer.find('"', colon + 1)
+    if quote == -1:
+        return ""
+    out: List[str] = []
+    i = quote + 1
+    n = len(buffer)
+    while i < n:
+        ch = buffer[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                break  # trailing escape, value not finished
+            nxt = buffer[i + 1]
+            out.append({"n": "\n", "t": "\t", '"': '"', "\\": "\\", "/": "/"}.get(nxt, nxt))
+            i += 2
+            continue
+        if ch == '"':
+            break  # closing quote -> value complete
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def stream_command(
+    query: str,
+    cfg: Config,
+    *,
+    os_name: str,
+    shell: str,
+    cwd: str,
+    on_delta: Optional[Callable[[str], None]] = None,
+    timeout: float = 60.0,
+) -> Suggestion:
+    """Streaming NL->command call.
+
+    `on_delta` is called with the full accumulated content so far each time a
+    chunk arrives (use extract_partial_command to show the command live).
+    Returns the parsed Suggestion once the stream completes.
+    """
+    if not cfg.has_key:
+        raise LLMError("No API key configured.")
+
+    content = ""
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            with client.stream(
+                "POST",
+                f"{cfg.base_url}/chat/completions",
+                json=_payload(cfg, SYSTEM_PROMPT, _user_message(query, os_name, shell, cwd),
+                              stream=True),
+                headers=_headers(cfg),
+            ) as resp:
+                if resp.status_code != 200:
+                    detail = resp.read().decode(errors="replace").strip()
+                    raise LLMError(
+                        f"DeepSeek returned HTTP {resp.status_code}: {detail[:300]}"
+                    )
+                for line in resp.iter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[len("data:"):].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                        delta = chunk["choices"][0]["delta"].get("content")
+                    except (ValueError, KeyError, IndexError):
+                        continue
+                    if delta:
+                        content += delta
+                        if on_delta is not None:
+                            on_delta(content)
+    except httpx.HTTPError as exc:
+        raise LLMError(f"Request to DeepSeek failed: {exc}") from exc
+
+    return _suggestion_from_content(content)
