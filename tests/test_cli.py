@@ -187,3 +187,50 @@ def test_explain_missing_key_exits_1(monkeypatch):
     )
     result = runner.invoke(cli.explain_app, ["ls"])
     assert result.exit_code == 1
+
+
+# --- argv routing (config/explain vs. natural-language query) ------------- #
+
+def _route(monkeypatch, argv):
+    """Run cli.app() with a fake argv and report which sub-app it dispatched to."""
+    routed = {}
+    monkeypatch.setattr(cli.sys, "argv", ["nlsh", *argv])
+    monkeypatch.setattr(cli, "config_app", lambda **k: routed.update(to="config", **k))
+    monkeypatch.setattr(cli, "explain_app", lambda **k: routed.update(to="explain", **k))
+    monkeypatch.setattr(cli, "run_app", lambda **k: routed.update(to="run", **k))
+    cli.app()
+    return routed
+
+
+def test_route_config_subcommand(monkeypatch):
+    routed = _route(monkeypatch, ["config", "show"])
+    assert routed["to"] == "config"
+    assert routed["args"] == ["show"]
+
+
+def test_route_config_bare_shows_help(monkeypatch):
+    assert _route(monkeypatch, ["config"])["to"] == "config"
+
+
+def test_route_config_natural_language_is_a_query(monkeypatch):
+    routed = _route(monkeypatch, ["config", "the", "nginx", "proxy"])
+    assert routed["to"] == "run"
+    assert routed["args"] == ["config", "the", "nginx", "proxy"]
+
+
+def test_route_explain_subcommand(monkeypatch):
+    routed = _route(monkeypatch, ["explain", "git", "log"])
+    assert routed["to"] == "explain"
+    assert routed["args"] == ["git", "log"]
+
+
+def test_route_dashdash_forces_query(monkeypatch):
+    routed = _route(monkeypatch, ["--", "explain", "why", "my", "disk", "is", "full"])
+    assert routed["to"] == "run"
+    assert routed["args"] == ["explain", "why", "my", "disk", "is", "full"]
+
+
+def test_route_plain_query(monkeypatch):
+    routed = _route(monkeypatch, ["find", "large", "files"])
+    assert routed["to"] == "run"
+    assert routed["args"] == ["find", "large", "files"]

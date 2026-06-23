@@ -22,8 +22,8 @@ except ModuleNotFoundError:  # pragma: no cover - fallback for 3.9/3.10
 
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
-# deepseek-chat / deepseek-reasoner are deprecated on 2026-07-24;
-# v4 models are the current generation (…-flash is the cheaper/faster tier).
+# DeepSeek v4 is the current generation: …-flash is the cheaper/faster tier,
+# …-pro the stronger one (selected with --pro).
 FLASH_MODEL = "deepseek-v4-flash"
 PRO_MODEL = "deepseek-v4-pro"
 DEFAULT_MODEL = FLASH_MODEL

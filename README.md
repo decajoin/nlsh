@@ -88,6 +88,13 @@ nlsh <natural language request>
 The command streams in live as the model generates it (on a terminal); use
 `--no-stream` to disable.
 
+`config` and `explain` are reserved subcommand names. If your request happens to
+start with one of them, put `--` first to force translate mode:
+
+```sh
+nlsh -- explain why my disk keeps filling up
+```
+
 At the confirmation prompt: `y` runs, `n` cancels, `e` edits first, `c` copies
 the command to the clipboard without running it. Commands that match risky
 patterns (`rm -rf`, `dd of=/dev/…`, `mkfs`, fork bombs, `curl … | sh`, `sudo`,
