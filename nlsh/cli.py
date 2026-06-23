@@ -472,9 +472,28 @@ def explain(
 # --------------------------------------------------------------------------- #
 # Entry point: route `nlsh config`/`nlsh explain` to their apps, else run.
 # --------------------------------------------------------------------------- #
+# The config subcommands form a closed set, so we can tell "nlsh config show"
+# (a subcommand) apart from "nlsh config the nginx proxy" (a request that just
+# happens to start with the word "config").
+_CONFIG_SUBCOMMANDS = {"set-key", "set-model", "show"}
+_HELP_FLAGS = {"-h", "--help"}
+
+
 def app() -> None:
     argv = sys.argv[1:]
-    if argv and argv[0] == "config":
+
+    # An explicit "--" forces the default (translate) command, so a natural
+    # language request that starts with a reserved word isn't mistaken for a
+    # subcommand:  nlsh -- explain why my disk is full
+    if argv and argv[0] == "--":
+        run_app(args=argv[1:], prog_name="nlsh")
+        return
+
+    # "config" routes to the config subcommands only when it is actually followed
+    # by one (or by a help flag, or nothing); otherwise it is a request to translate.
+    if argv and argv[0] == "config" and (
+        len(argv) == 1 or argv[1] in _CONFIG_SUBCOMMANDS or argv[1] in _HELP_FLAGS
+    ):
         config_app(args=argv[1:], prog_name="nlsh config")
     elif argv and argv[0] == "explain":
         explain_app(args=argv[1:], prog_name="nlsh explain")
